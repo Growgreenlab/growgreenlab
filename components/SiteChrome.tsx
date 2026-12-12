@@ -27,9 +27,12 @@ const PLATFORM_LINKS = [
 export default function SiteChrome({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const isChat = pathname?.startsWith("/community/");
+  // Dark dashboard preview (ui-dark-dashboard) carries its own app
+  // shell (sidebar + topbar), so the site header/footer stay off.
+  const isDashboard = pathname === "/dashboard";
 
-  if (isChat) {
-    // Full-screen chat: no site header, no footer
+  if (isChat || isDashboard) {
+    // Full-screen surfaces: no site header, no footer
     return <>{children}</>;
   }
 

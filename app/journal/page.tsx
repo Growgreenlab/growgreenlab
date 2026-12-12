@@ -189,9 +189,16 @@ export default function JournalPage() {
   // Deep links: /journal?tab=analytics (e.g. the "Edge Analyzer" nav link)
   // opens the journal on that tab. Without the param, behavior is unchanged.
   useEffect(() => {
-    const t = new URLSearchParams(window.location.search).get("tab");
+    const params = new URLSearchParams(window.location.search);
+    const t = params.get("tab");
     if (t === "overview" || t === "trades" || t === "review" || t === "calendar" || t === "analytics") {
       setTab(t);
+    }
+    // Deep link: /journal?tab=trades&add=1 (dashboard "+" button)
+    // opens the existing Add Trade form. No param = unchanged.
+    if (params.get("add") === "1") {
+      setTab("trades");
+      setShowRealForm(true);
     }
   }, []);
   const [period, setPeriod] = useState<Period>("all");
