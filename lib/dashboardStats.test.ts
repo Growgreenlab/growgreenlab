@@ -3,7 +3,10 @@
  * dashboard stat engine (lib/dashboardStats.ts).
  * Run: npx -y tsx lib/dashboardStats.test.ts
  */
-import { computeDashboardStats, cumulativeEquity, type DashboardTrade } from "./dashboardStats";
+import {
+  computeDashboardStats, cumulativeEquity, periodTrades,
+  previousPeriod, dailyPnlSeries, type DashboardTrade,
+} from "./dashboardStats";
 
 let passed = 0, failed = 0;
 function check(name: string, cond: boolean) {
@@ -84,6 +87,26 @@ const ranged90 = cumulativeEquity(
 );
 check("90d equity includes Oct trade", ranged90.length === 2);
 approx("90d cum 530", ranged90[1].cumPnl, 530);
+
+/* Period helpers (differentiation pass): 7d window ending
+ * 2026-12-12 starts 2026-12-06; previous window 11-29..12-05. */
+const periodSet = [
+  T("OLD", "2026-11-20", 999), T("PREV", "2026-12-01", 40),
+  T("PREV", "2026-12-05", -10), T("CUR", "2026-12-06", 25),
+  T("CUR", "2026-12-12", -5), T("CUR", "2026-12-12", 15),
+];
+const today = new Date(2026, 11, 12);
+check("7d periodTrades keeps 3", periodTrades(periodSet, 7, today).length === 3);
+check("all periodTrades keeps everything", periodTrades(periodSet, "all", today).length === 6);
+const prev = previousPeriod(periodSet, 7, today);
+check("previousPeriod count 2", prev?.tradeCount === 2);
+approx("previousPeriod net 30", prev?.netPnl ?? null, 30);
+check("previousPeriod all is null", previousPeriod(periodSet, "all", today) === null);
+const daily = dailyPnlSeries(periodSet, 7, today);
+check("daily series 2 days", daily.length === 2);
+approx("daily day1 25", daily[0].pnl, 25);
+approx("daily day2 10", daily[1].pnl, 10);
+check("daily empty period []", dailyPnlSeries([], 30, today).length === 0);
 
 console.log(`\n=== DASHBOARD STATS RESULT: ${passed} passed, ${failed} failed ===`);
 if (failed > 0) process.exit(1);

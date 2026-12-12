@@ -14,7 +14,7 @@
  * computes the cards. Guests and empty accounts get honest empty
  * states — never fabricated stats.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import "./dashboard.css";
 import BrandLogo from "../../components/BrandLogo";
@@ -23,8 +23,8 @@ import { fmtPnl } from "../../lib/journal";
 import { entitlementSourceLabel } from "../../lib/entitlements";
 import { loadDashboardData, type DashboardData } from "../../lib/dashboardData";
 import {
-  computeDashboardStats, cumulativeEquity, localDateStr,
-  type EquityRange,
+  computeDashboardStats, cumulativeEquity, dailyPnlSeries, localDateStr,
+  periodTrades, previousPeriod, type EquityRange,
 } from "../../lib/dashboardStats";
 
 /* ---------------- inline SVG icons (stroke, 24 viewBox) ---------------- */
@@ -150,8 +150,11 @@ function DayGauge({ win, be, loss }: { win: number; be: number; loss: number }) 
   );
 }
 
-/* Cumulative equity curve (lightweight SVG, no chart lib). */
+/* Cumulative equity curve: gradient area, drawdown shading
+ * (gap below running peak), hover/tap crosshair readout. */
 function EquityChart({ points }: { points: { tradeDate: string; cumPnl: number }[] }) {
+  const [hover, setHover] = useState<number | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const W = 720, H = 230, PAD_L = 8, PAD_R = 14, PAD_T = 16, PAD_B = 24;
   const values = points.map((p) => p.cumPnl);
   const min = Math.min(0, ...values);
@@ -161,21 +164,142 @@ function EquityChart({ points }: { points: { tradeDate: string; cumPnl: number }
   const y = (v: number) => PAD_T + (1 - (v - min) / span) * (H - PAD_T - PAD_B);
   const line = points.map((p, i) => `${i === 0 ? "M" : "L"} ${x(i).toFixed(1)} ${y(p.cumPnl).toFixed(1)}`).join(" ");
   const area = `${line} L ${x(points.length - 1).toFixed(1)} ${y(0).toFixed(1)} L ${x(0).toFixed(1)} ${y(0).toFixed(1)} Z`;
+  // Drawdown band: polygon between running peak and the curve.
+  let peak = -Infinity;
+  const peakPts = points.map((p) => { peak = Math.max(peak, p.cumPnl); return peak; });
+  const ddBand =
+    peakPts.map((v, i) => `${i === 0 ? "M" : "L"} ${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(" ") +
+    [...points].reverse().map((p, ri) => ` L ${x(points.length - 1 - ri).toFixed(1)} ${y(p.cumPnl).toFixed(1)}`).join("") + " Z";
   const last = points[points.length - 1];
   const stroke = last.cumPnl >= 0 ? "var(--dg-green)" : "var(--dg-red)";
+  const onMove = (e: React.PointerEvent) => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect || points.length < 2) return;
+    const frac = ((e.clientX - rect.left) / rect.width) * W;
+    const idx = Math.round(((frac - PAD_L) / (W - PAD_L - PAD_R)) * (points.length - 1));
+    setHover(Math.max(0, Math.min(points.length - 1, idx)));
+  };
+  const hp = hover != null ? points[hover] : null;
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img"
-      aria-label={`Cumulative equity from ${points[0].tradeDate} to ${last.tradeDate}, ending at ${fmtPnl(last.cumPnl)}`}>
-      <line x1={PAD_L} x2={W - PAD_R} y1={y(0)} y2={y(0)} stroke="var(--dg-border)" strokeDasharray="4 5" strokeWidth="1" />
-      <path d={area} fill={stroke} opacity="0.12" />
-      <path d={line} fill="none" stroke={stroke} strokeWidth="2.4" strokeLinejoin="round" strokeLinecap="round" />
-      <circle cx={x(points.length - 1)} cy={y(last.cumPnl)} r="4.5" fill={stroke} stroke="var(--dg-card)" strokeWidth="2" />
-      <text x={PAD_L} y={H - 6} fill="var(--dg-faint)" fontSize="11.5">{points[0].tradeDate}</text>
-      <text x={W - PAD_R} y={H - 6} fill="var(--dg-faint)" fontSize="11.5" textAnchor="end">{last.tradeDate}</text>
-      <text x={PAD_L} y={12} fill="var(--dg-faint)" fontSize="11.5">High {fmtPnl(max)}</text>
-      <text x={W - PAD_R} y={12} fill="var(--dg-faint)" fontSize="11.5" textAnchor="end">Low {fmtPnl(min)}</text>
-    </svg>
+    <div className="dg-chart-wrap">
+      <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} width="100%" role="img"
+        aria-label={`Cumulative equity from ${points[0].tradeDate} to ${last.tradeDate}, ending at ${fmtPnl(last.cumPnl)}`}
+        onPointerMove={onMove} onPointerLeave={() => setHover(null)}
+        style={{ touchAction: "pan-y", display: "block" }}>
+        <defs>
+          <linearGradient id="dg-eq-grad" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="var(--dg-green)" />
+            <stop offset="100%" stopColor="var(--dg-lav)" />
+          </linearGradient>
+          <linearGradient id="dg-eq-area" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--dg-green)" stopOpacity="0.28" />
+            <stop offset="100%" stopColor="var(--dg-lav)" stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        <line x1={PAD_L} x2={W - PAD_R} y1={y(0)} y2={y(0)} stroke="var(--dg-border)" strokeDasharray="4 5" strokeWidth="1" />
+        <path d={ddBand} fill="var(--dg-red)" opacity="0.09" />
+        <path d={area} fill="url(#dg-eq-area)" />
+        <path d={line} fill="none" stroke={last.cumPnl >= 0 ? "url(#dg-eq-grad)" : stroke} strokeWidth="2.6" strokeLinejoin="round" strokeLinecap="round" />
+        {hp && hover != null && (
+          <>
+            <line x1={x(hover)} x2={x(hover)} y1={PAD_T} y2={H - PAD_B} stroke="var(--dg-faint)" strokeDasharray="3 4" strokeWidth="1" />
+            <circle cx={x(hover)} cy={y(hp.cumPnl)} r="5" fill="var(--dg-card)" stroke="var(--dg-green-ink)" strokeWidth="2.4" />
+          </>
+        )}
+        <circle cx={x(points.length - 1)} cy={y(last.cumPnl)} r="4.5" fill={stroke} stroke="var(--dg-card)" strokeWidth="2" />
+        <text x={PAD_L} y={H - 6} fill="var(--dg-faint)" fontSize="11.5">{points[0].tradeDate}</text>
+        <text x={W - PAD_R} y={H - 6} fill="var(--dg-faint)" fontSize="11.5" textAnchor="end">{last.tradeDate}</text>
+        <text x={PAD_L} y={12} fill="var(--dg-faint)" fontSize="11.5">High {fmtPnl(max)}</text>
+        <text x={W - PAD_R} y={12} fill="var(--dg-faint)" fontSize="11.5" textAnchor="end">Low {fmtPnl(min)}</text>
+      </svg>
+      <div className="dg-chart-readout" aria-live="polite">
+        {hp
+          ? <>{hp.tradeDate} · <b className={pnlClass(hp.cumPnl)}>{fmtPnl(hp.cumPnl)}</b> cumulative</>
+          : <>Hover or tap the curve · pink band = drawdown from peak</>}
+      </div>
+    </div>
   );
+}
+
+/* Daily P&L mini-bars (real per-day series; no smoothing). */
+function SparkBars({ series }: { series: { tradeDate: string; pnl: number }[] }) {
+  if (series.length === 0) return null;
+  const maxAbs = Math.max(...series.map((d) => Math.abs(d.pnl)), 1);
+  const shown = series.slice(-28);
+  return (
+    <div className="dg-spark" aria-hidden="true">
+      {shown.map((d) => (
+        <span key={d.tradeDate} title={`${d.tradeDate} ${fmtPnl(d.pnl)}`}
+          className={d.pnl >= 0 ? "up" : "down"}
+          style={{ height: `${Math.max(12, (Math.abs(d.pnl) / maxAbs) * 100)}%` }} />
+      ))}
+    </div>
+  );
+}
+
+/* Trade DNA discipline ring — plan adherence with sample size.
+ * Below 3 graded trades it refuses to show a score. */
+function DisciplineRing({ pct, recorded }: { pct: number | null; recorded: number }) {
+  const R = 30, C = 2 * Math.PI * R;
+  const enough = pct != null && recorded >= 3;
+  return (
+    <div className="dg-ring-wrap">
+      <svg width="76" height="76" viewBox="0 0 76 76" role="img"
+        aria-label={enough ? `Plan adherence ${pct}% over ${recorded} graded trades` : "Not enough graded trades for a discipline score"}>
+        <defs>
+          <linearGradient id="dg-ring-grad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stopColor="var(--dg-green)" />
+            <stop offset="100%" stopColor="var(--dg-lav)" />
+          </linearGradient>
+        </defs>
+        <circle cx="38" cy="38" r={R} fill="none" stroke="var(--dg-border)" strokeWidth="8" />
+        {enough && (
+          <circle cx="38" cy="38" r={R} fill="none" stroke="url(#dg-ring-grad)" strokeWidth="8"
+            strokeLinecap="round" strokeDasharray={C}
+            strokeDashoffset={C * (1 - pct / 100)}
+            transform="rotate(-90 38 38)" style={{ transition: "stroke-dashoffset .7s ease" }} />
+        )}
+        <text x="38" y="43" textAnchor="middle" fill="var(--dg-text)" fontSize="17" fontWeight="750">
+          {enough ? `${pct}%` : "—"}
+        </text>
+      </svg>
+      <div className="dg-ring-text">
+        <div className="dg-ring-title">Trade DNA discipline</div>
+        <div className="dg-ring-sub">
+          {enough
+            ? `Followed plan on ${recorded} graded trades`
+            : recorded > 0
+              ? `Grade ${3 - recorded} more trade${3 - recorded === 1 ? "" : "s"} to unlock your score (${recorded}/3)`
+              : "Grade followed-plan in Trade Review to build your score"}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* Count-up for headline numerals; instant under reduced-motion. */
+function useCountUp(target: number, durationMs = 650): number {
+  const [value, setValue] = useState(target);
+  const first = useRef(true);
+  useEffect(() => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setValue(target); return;
+    }
+    const from = first.current ? 0 : value;
+    first.current = false;
+    if (from === target) { setValue(target); return; }
+    let raf = 0;
+    const t0 = performance.now();
+    const tick = (t: number) => {
+      const k = Math.min(1, (t - t0) / durationMs);
+      setValue(from + (target - from) * (1 - Math.pow(1 - k, 3)));
+      if (k < 1) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target]);
+  return value;
 }
 
 export default function DashboardPage() {
@@ -184,6 +308,9 @@ export default function DashboardPage() {
   const [collapsed, setCollapsed] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [range, setRange] = useState<EquityRange>(90);
+  const [cmd, setCmd] = useState("");
+  const [cmdFocus, setCmdFocus] = useState(false);
+  const cmdRef = useRef<HTMLInputElement | null>(null);
   const [promptDismissed, setPromptDismissed] = useState(false);
   // Set on mount so greeting/date use the viewer's local time,
   // never the server's (avoids hydration mismatch).
@@ -199,7 +326,12 @@ export default function DashboardPage() {
   }, []);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setDrawerOpen(false); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { setDrawerOpen(false); setCmd(""); cmdRef.current?.blur(); }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault(); cmdRef.current?.focus();
+      }
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
@@ -216,14 +348,30 @@ export default function DashboardPage() {
     window.location.href = "/";
   };
 
-  const stats = useMemo(
+  /* Period selector drives cards + chart together; all-time stats
+   * still power prompts/banner so they never mislead. */
+  const allStats = useMemo(
     () => (data ? computeDashboardStats(data.trades) : null),
     [data],
+  );
+  const stats = useMemo(
+    () => (data ? computeDashboardStats(periodTrades(data.trades, range)) : null),
+    [data, range],
   );
   const equity = useMemo(
     () => (data ? cumulativeEquity(data.trades, range) : []),
     [data, range],
   );
+  const dailySeries = useMemo(
+    () => (data ? dailyPnlSeries(data.trades, range) : []),
+    [data, range],
+  );
+  const prevPeriod = useMemo(
+    () => (data ? previousPeriod(data.trades, range) : null),
+    [data, range],
+  );
+  const animatedNet = useCountUp(stats?.netPnl ?? 0);
+  const animatedWinPct = useCountUp(stats?.tradeWinPct ?? 0);
 
   const user = data?.user ?? null;
   const firstName = user?.displayName?.trim().split(/\s+/)[0] ?? null;
@@ -239,7 +387,7 @@ export default function DashboardPage() {
   /* Smart prompt from real state, priority order. Dismissal is
    * per-day + per-kind in sessionStorage. */
   const prompt = useMemo(() => {
-    if (!data || !stats || !user || !now) return null;
+    if (!data || !allStats || !user || !now) return null;
     const dow = now.getDay();
     if (data.draftsToReview > 0) {
       return {
@@ -249,7 +397,7 @@ export default function DashboardPage() {
         cta: "Open journal", href: "/journal",
       };
     }
-    if (stats.tradeCount === 0) {
+    if (allStats.tradeCount === 0) {
       return {
         kind: "first-trade",
         title: "Log your first trade",
@@ -265,7 +413,7 @@ export default function DashboardPage() {
         cta: "Open analytics", href: "/journal?tab=analytics",
       };
     }
-    const last = stats.lastTradeDate;
+    const last = allStats.lastTradeDate;
     const daysSince = last
       ? Math.floor((new Date(localDateStr(now)).getTime() - new Date(last).getTime()) / 86400000)
       : null;
@@ -278,7 +426,7 @@ export default function DashboardPage() {
       };
     }
     return null;
-  }, [data, stats, user, now]);
+  }, [data, allStats, user, now]);
 
   useEffect(() => {
     if (!prompt || !now) return;
@@ -298,6 +446,27 @@ export default function DashboardPage() {
   const planPct = data && data.planRecorded > 0
     ? Math.round((data.planFollowed / data.planRecorded) * 100)
     : null;
+
+  const todayStr = now ? localDateStr(now) : null;
+  const tradesToday = data && todayStr
+    ? data.trades.filter((t) => t.tradeDate === todayStr).length
+    : 0;
+  const pnlToday = data && todayStr
+    ? data.trades.filter((t) => t.tradeDate === todayStr)
+        .reduce((s, t) => s + t.realizedPnl, 0)
+    : 0;
+  const ent = data?.entitlement ?? null;
+
+  /* Command bar: jump to any real route/action (Ctrl/⌘K). */
+  const cmdItems = useMemo(() => {
+    const base = NAV.flatMap((g) => g.items)
+      .filter((i) => i.href)
+      .map((i) => ({ label: i.label, icon: i.icon, href: i.href as string }));
+    base.push({ label: "Add Trade", icon: "plus", href: "/journal?tab=trades&add=1" });
+    base.push({ label: "Pricing / Pro", icon: "spark", href: "/pricing" });
+    const q = cmd.trim().toLowerCase();
+    return q ? base.filter((i) => i.label.toLowerCase().includes(q)) : base;
+  }, [cmd]);
 
   return (
     <div className="dg-root" data-dash-theme={theme}>
@@ -400,6 +569,29 @@ export default function DashboardPage() {
               <Icon name="menu" />
             </button>
             <span className="dg-topbar-brand"><BrandLogo /></span>
+            <div className="dg-cmd">
+              <span className="dg-cmd-icon" aria-hidden="true">⌕</span>
+              <input ref={cmdRef} value={cmd} type="search"
+                placeholder="Jump to journal, replay, drills…"
+                aria-label="Jump to a GrowGreenLab page"
+                onChange={(e) => setCmd(e.target.value)}
+                onFocus={() => setCmdFocus(true)}
+                onBlur={() => window.setTimeout(() => setCmdFocus(false), 140)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && cmdItems[0]) window.location.href = cmdItems[0].href;
+                }} />
+              <kbd className="dg-cmd-kbd">Ctrl K</kbd>
+              {cmdFocus && cmd.trim() && (
+                <div className="dg-cmd-results" role="listbox" aria-label="Matching pages">
+                  {cmdItems.length === 0 && <div className="dg-cmd-empty">No matching page</div>}
+                  {cmdItems.slice(0, 7).map((i) => (
+                    <Link key={i.label} href={i.href} className="dg-cmd-item" role="option" aria-selected="false">
+                      <Icon name={i.icon} size={17} /> {i.label}
+                    </Link>
+                  ))}
+                </div>
+              )}
+            </div>
             <div className="dg-topbar-spacer" />
             <button className="dg-icon-btn" onClick={toggleTheme}
               aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}>
@@ -435,6 +627,54 @@ export default function DashboardPage() {
               </section>
             )}
 
+            {user && (
+              <>
+                <nav className="dg-quick" aria-label="Quick actions">
+                  <Link className="dg-quick-item" href="/replay">
+                    <Icon name="replay" size={21} /><span>Daily Replay</span>
+                    <small>Sealed practice</small>
+                  </Link>
+                  <Link className="dg-quick-item" href="/drills">
+                    <Icon name="drills" size={21} /><span>Breakout Drills</span>
+                    <small>Train recognition</small>
+                  </Link>
+                  <Link className="dg-quick-item" href="/journal?tab=trades&add=1">
+                    <Icon name="plus" size={21} /><span>Add Trade</span>
+                    <small>Journal it now</small>
+                  </Link>
+                  <Link className="dg-quick-item" href="/journal?tab=analytics">
+                    <Icon name="export" size={21} /><span>AI Edge</span>
+                    <small>Export your edge</small>
+                  </Link>
+                </nav>
+
+                <section className="dg-today" aria-label="Today at a glance">
+                  <DisciplineRing pct={planPct} recorded={data?.planRecorded ?? 0} />
+                  <div className="dg-today-cells">
+                    <div className="dg-today-cell">
+                      <span className="dg-today-label">Trades today</span>
+                      <span className="dg-today-value">{tradesToday}</span>
+                      <span className="dg-today-sub">{tradesToday > 0 ? fmtPnl(pnlToday) : "None logged yet"}</span>
+                    </div>
+                    <div className="dg-today-cell">
+                      <span className="dg-today-label">Replay drafts</span>
+                      <span className="dg-today-value">{data?.draftsToReview ?? 0}</span>
+                      <span className="dg-today-sub">{(data?.draftsToReview ?? 0) > 0 ? "Waiting for review" : "All reviewed"}</span>
+                    </div>
+                    <div className="dg-today-cell">
+                      <span className="dg-today-label">Plan allowance</span>
+                      <span className="dg-today-value">
+                        {ent ? (ent.is_pro ? "Pro" : `${ent.trades_remaining ?? "—"}/${ent.trades_limit}`) : "—"}
+                      </span>
+                      <span className="dg-today-sub">
+                        {ent ? (ent.is_pro ? "Unlimited trades" : "Free trades left today") : "Checking plan…"}
+                      </span>
+                    </div>
+                  </div>
+                </section>
+              </>
+            )}
+
             {data && !user && (
               <section className="dg-empty-hero">
                 <h2>Your trading command center</h2>
@@ -452,16 +692,22 @@ export default function DashboardPage() {
             )}
 
             <div className="dg-section-head">
-              <h2>Dashboard</h2>
+              <h2>Performance</h2>
               <span className="dg-currency-chip">USD</span>
+              <div className="dg-range" role="group" aria-label="Stats period">
+                {([7, 30, 90, "all"] as EquityRange[]).map((r) => (
+                  <button key={String(r)} className={range === r ? "active" : ""}
+                    aria-pressed={range === r} onClick={() => setRange(r)}>
+                    {r === "all" ? "All" : `${r}D`}
+                  </button>
+                ))}
+              </div>
               <span className="dg-section-note">
-                {stats && stats.tradeCount > 0
-                  ? `All closed trades · last ${stats.lastTradeDate}`
-                  : "All closed trades"}
+                {range === "all" ? "All closed trades" : `Last ${range} days · closed trades`}
               </span>
             </div>
 
-            {user && stats && stats.tradeCount > 0 && (
+            {user && allStats && allStats.tradeCount > 0 && (
               <div className="dg-banner">
                 <Icon name="check" size={21} />
                 <span>
@@ -487,11 +733,17 @@ export default function DashboardPage() {
                   <div className="dg-card">
                     <div className="dg-card-label">Net P&amp;L</div>
                     <div className={`dg-card-value ${pnlClass(stats.netPnl)}`}>
-                      {stats.tradeCount > 0 ? fmtPnl(stats.netPnl) : "$0"}
+                      {stats.tradeCount > 0 ? fmtPnl(animatedNet) : "$0"}
                     </div>
                     <div className="dg-card-sub">
-                      {stats.tradeCount > 0 ? "Realized, all sources" : "No trades yet"}
+                      {stats.tradeCount > 0 ? "Realized, all sources" : "No trades in period"}
+                      {prevPeriod && prevPeriod.tradeCount > 0 && (
+                        <span className={`dg-delta-chip ${pnlClass(stats.netPnl - prevPeriod.netPnl)}`}>
+                          {stats.netPnl - prevPeriod.netPnl >= 0 ? "▲" : "▼"} {fmtPnl(Math.abs(stats.netPnl - prevPeriod.netPnl))} vs prior {range}D
+                        </span>
+                      )}
                     </div>
+                    <SparkBars series={dailySeries} />
                   </div>
 
                   <div className="dg-card">
@@ -499,12 +751,19 @@ export default function DashboardPage() {
                       Trade win %
                       <span className="dg-count-chip">{stats.tradeCount} trade{stats.tradeCount === 1 ? "" : "s"}</span>
                     </div>
-                    <div className="dg-card-value">{fmtPct0(stats.tradeWinPct)}</div>
+                    <div className="dg-card-value">{stats.tradeWinPct == null ? "—" : `${Math.round(animatedWinPct)}%`}</div>
                     <div className="dg-card-sub">
                       {stats.tradeCount > 0
                         ? `${stats.wins}W · ${stats.losses}L · ${stats.breakevens}BE`
                         : "No Trades"}
                     </div>
+                    {stats.tradeCount > 0 && (
+                      <div className="dg-dist" aria-hidden="true">
+                        <span className="w" style={{ flexGrow: stats.wins }} />
+                        <span className="be" style={{ flexGrow: stats.breakevens }} />
+                        <span className="l" style={{ flexGrow: stats.losses }} />
+                      </div>
+                    )}
                   </div>
 
                   <div className="dg-card">
@@ -601,14 +860,7 @@ export default function DashboardPage() {
                 <section className="dg-equity" aria-label="Cumulative equity">
                   <div className="dg-equity-head">
                     <h3>Cumulative Equity (USD)</h3>
-                    <div className="dg-range" role="group" aria-label="Equity range">
-                      {([30, 90, "all"] as EquityRange[]).map((r) => (
-                        <button key={String(r)} className={range === r ? "active" : ""}
-                          aria-pressed={range === r} onClick={() => setRange(r)}>
-                          {r === "all" ? "All" : `${r} Days`}
-                        </button>
-                      ))}
-                    </div>
+                    <span className="dg-currency-chip">{range === "all" ? "ALL TIME" : `LAST ${range} DAYS`}</span>
                   </div>
                   {equity.length > 0 ? (
                     <>
@@ -638,6 +890,28 @@ export default function DashboardPage() {
           </main>
         </div>
       </div>
+
+      {/* Mobile bottom navigation — app-like, distinct from a
+          hamburger-only shell. Center action = Add Trade. */}
+      <nav className="dg-bottomnav" aria-label="Primary">
+        <Link href="/dashboard" className="dg-bn-item active" aria-current="page">
+          <Icon name="dashboard" size={21} /><span>Home</span>
+        </Link>
+        <Link href="/journal" className="dg-bn-item">
+          <Icon name="journal" size={21} /><span>Journal</span>
+          {data && data.draftsToReview > 0 && <span className="dg-bn-badge">{data.draftsToReview}</span>}
+        </Link>
+        <Link href={user ? "/journal?tab=trades&add=1" : "/login"} className="dg-bn-add"
+          aria-label={user ? "Add a trade" : "Sign in to add a trade"}>
+          <Icon name="plus" size={26} />
+        </Link>
+        <Link href="/replay" className="dg-bn-item">
+          <Icon name="replay" size={21} /><span>Replay</span>
+        </Link>
+        <button className="dg-bn-item" onClick={() => setDrawerOpen(true)} aria-label="Open full menu">
+          <Icon name="menu" size={21} /><span>More</span>
+        </button>
+      </nav>
 
       <Link className="dg-fab"
         href={user ? "/journal?tab=trades&add=1" : "/login"}

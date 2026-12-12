@@ -125,7 +125,57 @@ export interface EquityPoint {
   cumPnl: number;
 }
 
-export type EquityRange = 30 | 90 | "all";
+export type EquityRange = 7 | 30 | 90 | "all";
+
+/** Trades inside the selected period window (all = everything). */
+export function periodTrades(
+  trades: DashboardTrade[],
+  range: EquityRange,
+  today: Date = new Date(),
+): DashboardTrade[] {
+  if (range === "all") return trades;
+  const start = new Date(today);
+  start.setDate(start.getDate() - (range - 1));
+  const startStr = localDateStr(start);
+  return trades.filter((t) => t.tradeDate >= startStr);
+}
+
+/**
+ * Net P&L + count for the equal-length window immediately before
+ * the selected period — the honest "vs previous period" baseline.
+ * Null for "all" (no previous window exists).
+ */
+export function previousPeriod(
+  trades: DashboardTrade[],
+  range: EquityRange,
+  today: Date = new Date(),
+): { netPnl: number; tradeCount: number } | null {
+  if (range === "all") return null;
+  const end = new Date(today);
+  end.setDate(end.getDate() - range);
+  const start = new Date(today);
+  start.setDate(start.getDate() - (2 * range - 1));
+  const startStr = localDateStr(start);
+  const endStr = localDateStr(end);
+  const prev = trades.filter((t) => t.tradeDate >= startStr && t.tradeDate <= endStr);
+  return {
+    netPnl: prev.reduce((s, t) => s + t.realizedPnl, 0),
+    tradeCount: prev.length,
+  };
+}
+
+/** Per-day realized P&L inside the period, chronological (sparkline input). */
+export function dailyPnlSeries(
+  trades: DashboardTrade[],
+  range: EquityRange,
+  today: Date = new Date(),
+): { tradeDate: string; pnl: number }[] {
+  const byDay = new Map<string, number>();
+  for (const t of periodTrades(trades, range, today)) {
+    byDay.set(t.tradeDate, (byDay.get(t.tradeDate) ?? 0) + t.realizedPnl);
+  }
+  return [...byDay.keys()].sort().map((d) => ({ tradeDate: d, pnl: byDay.get(d)! }));
+}
 
 /** YYYY-MM-DD for a Date in local time (matches journal date strings). */
 export function localDateStr(d: Date): string {
