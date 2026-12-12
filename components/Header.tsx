@@ -7,6 +7,7 @@ import { createClient, isSupabaseConfigured } from "../lib/supabaseClient";
 import BrandLogo from "./BrandLogo";
 
 const NAV_LINKS: { label: string; href: string; external?: boolean }[] = [
+  { label: "Dashboard", href: "/dashboard" },
   { label: "Simulator", href: "/replay" },
   { label: "Trade Journal", href: "/journal" },
   { label: "Breakout Drills", href: "/drills" },
