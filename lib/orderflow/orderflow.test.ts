@@ -273,6 +273,35 @@ const trade = (
     snapA.unclassifiedPct >= 0 && snapA.unclassifiedPct < 50);
 }
 
+/* ---------------- Phase 1.1 tape realism + advance parity ---------------- */
+{
+  const events = generateFixtureEvents();
+  const tradeTs = events.filter((e) => e.kind === "trade").map((e) => e.ts);
+  // Burst clustering: busiest 1s window >> median 1s count (RTH).
+  const perSec = new Map<number, number>();
+  for (const ts of tradeTs) {
+    const s = Math.floor(ts / 1000);
+    perSec.set(s, (perSec.get(s) ?? 0) + 1);
+  }
+  const counts = [...perSec.values()].sort((a, b) => a - b);
+  const median = counts[Math.floor(counts.length / 2)];
+  const maxSec = counts[counts.length - 1];
+  check("fixture tape is bursty (max 1s >> median 1s)", maxSec >= median * 4);
+  check("fixture RTH intensity is tape-like (>40k trades)", tradeTs.length > 40000);
+
+  // advance() in small slices == emitAll (rAF playback parity).
+  const src = new FixtureSource();
+  const c = new OrderFlowAggregator(FIXTURE_SYMBOL);
+  src.subscribe(FIXTURE_SYMBOL, (ev) => c.ingest(ev));
+  src.connect();
+  let guard = 0;
+  while (src.advance(16_700) && guard++ < 100000) { /* 16.7 sim-sec/frame */ }
+  const a2 = new OrderFlowAggregator(FIXTURE_SYMBOL);
+  for (const ev of events) a2.ingest(ev);
+  check("advance-sliced playback parity: identical bars",
+    JSON.stringify(c.snapshot().bars) === JSON.stringify(a2.snapshot().bars));
+}
+
 /* ---------------- recorded-format loader ---------------- */
 {
   const jsonl = [

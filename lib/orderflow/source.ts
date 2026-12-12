@@ -75,6 +75,7 @@ export class FixtureSource extends BaseSource {
   private events: MarketEvent[];
   private cursor = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private simNow: number | null = null;
   /** Simulated seconds advanced per real second. */
   speed = 60;
   playing = false;
@@ -140,19 +141,28 @@ export class FixtureSource extends BaseSource {
     return sawTrade;
   }
 
+  /**
+   * Advance simulated time by `simMs` and emit everything due.
+   * The page drives this from its single requestAnimationFrame loop
+   * (emit → snapshot → draw in one frame, no interval jitter).
+   * Returns true while events remain.
+   */
+  advance(simMs: number): boolean {
+    if (this.simNow === null)
+      this.simNow =
+        this.cursor > 0 ? this.events[this.cursor - 1].ts : this.sessionStart;
+    this.simNow += simMs;
+    this.emitUntil(this.simNow);
+    return this.cursor < this.events.length;
+  }
+
   play(): void {
     if (this.playing) return;
     this.playing = true;
     this.setStatus("connected", FIXTURE_LABEL);
-    let simNow =
-      this.cursor > 0
-        ? this.events[this.cursor - 1].ts
-        : this.sessionStart;
-    const tickMs = 100;
+    const tickMs = 50;
     this.timer = setInterval(() => {
-      simNow += this.speed * tickMs;
-      this.emitUntil(simNow);
-      if (this.cursor >= this.events.length) this.pause();
+      if (!this.advance(this.speed * tickMs)) this.pause();
     }, tickMs);
   }
 
@@ -167,6 +177,7 @@ export class FixtureSource extends BaseSource {
   reset(): void {
     this.pause();
     this.cursor = 0;
+    this.simNow = null;
     this.lastEventTs = null;
   }
 }

@@ -125,6 +125,11 @@ interface MutableCell {
 
 interface MutableBar {
   start: number;
+  /** Incremented on every ingest touching this bar (snapshot cache). */
+  version: number;
+  /** Cached ET date + CVD reset key inputs (avoid Intl per snapshot). */
+  etDate: string;
+  etMinutes: number;
   open: number;
   high: number;
   low: number;
@@ -146,6 +151,15 @@ export class OrderFlowAggregator {
   private seenIds = new Set<string>();
   private profileLevels = new Map<number, number>();
   private manualCvdEpoch = 0;
+  private configVersion = 0;
+  private profileVersion = 0;
+  private barCache = new Map<
+    number,
+    { version: number; configVersion: number; bar: FootprintBar }
+  >();
+  private profileCache: { version: number; profile: VolumeProfile } | null =
+    null;
+  private orderedCache: MutableBar[] | null = null;
   private cvdEpochByBar = new Map<number, number>();
 
   totalEligibleVolume = 0;
@@ -171,11 +185,13 @@ export class OrderFlowAggregator {
 
   setConfig(patch: Partial<AggregatorConfig>): void {
     this.cfg = { ...this.cfg, ...patch };
+    this.configVersion++;
   }
 
   /** Manual CVD reset: bars from now on start a new CVD epoch. */
   resetCvd(): void {
     this.manualCvdEpoch++;
+    this.configVersion++;
   }
 
   private groupPrice(price: number): number {
@@ -214,8 +230,12 @@ export class OrderFlowAggregator {
     const start = this.barStart(ev.ts);
     let bar = this.bars.get(start);
     if (!bar) {
+      const parts = etParts(start);
       bar = {
         start,
+        version: 0,
+        etDate: parts.date,
+        etMinutes: parts.minutes,
         open: ev.price,
         high: ev.price,
         low: ev.price,
@@ -231,6 +251,7 @@ export class OrderFlowAggregator {
       };
       this.bars.set(start, bar);
       this.cvdEpochByBar.set(start, this.manualCvdEpoch);
+      this.orderedCache = null;
     }
     if (ev.ts <= bar.firstTs) {
       bar.open = ev.price;
@@ -240,6 +261,7 @@ export class OrderFlowAggregator {
       bar.close = ev.price;
       bar.lastTs = ev.ts;
     }
+    bar.version++;
     bar.high = Math.max(bar.high, ev.price);
     bar.low = Math.min(bar.low, ev.price);
     bar.volume += ev.size;
@@ -269,6 +291,7 @@ export class OrderFlowAggregator {
       level,
       (this.profileLevels.get(level) ?? 0) + ev.size,
     );
+    this.profileVersion++;
     this.totalEligibleVolume += ev.size;
 
     const phase = sessionPhaseFor(ev.ts);
@@ -284,12 +307,13 @@ export class OrderFlowAggregator {
     return true;
   }
 
-  private cvdResetKey(barStart: number): string {
+  private cvdResetKey(bar: MutableBar): string {
     const mode = this.cfg.cvdReset;
     if (mode === "continuous") return "all";
     if (mode === "manual")
-      return `manual-${this.cvdEpochByBar.get(barStart) ?? 0}`;
-    const { date, minutes } = etParts(barStart);
+      return `manual-${this.cvdEpochByBar.get(bar.start) ?? 0}`;
+    const date = bar.etDate;
+    const minutes = bar.etMinutes;
     if (mode === "daily") return date;
     if (mode === "rth")
       return minutes >= RTH_START_MIN ? `${date}-rth` : `${date}-pre`;
@@ -349,6 +373,14 @@ export class OrderFlowAggregator {
   }
 
   private buildProfile(): VolumeProfile {
+    if (this.profileCache && this.profileCache.version === this.profileVersion)
+      return this.profileCache.profile;
+    const profile = this.buildProfileUncached();
+    this.profileCache = { version: this.profileVersion, profile };
+    return profile;
+  }
+
+  private buildProfileUncached(): VolumeProfile {
     const levels = [...this.profileLevels.entries()]
       .map(([price, volume]) => ({ price, volume }))
       .sort((a, b) => b.price - a.price);
@@ -384,21 +416,25 @@ export class OrderFlowAggregator {
   }
 
   snapshot(): AggregatorSnapshot {
-    const ordered = [...this.bars.values()].sort((a, b) => a.start - b.start);
+    if (!this.orderedCache)
+      this.orderedCache = [...this.bars.values()].sort(
+        (a, b) => a.start - b.start,
+      );
+    const ordered = this.orderedCache;
     let cvd = 0;
     let cvdKey: string | null = null;
     let pvCum = 0;
     let volCum = 0;
     let vwapDate: string | null = null;
     const bars: FootprintBar[] = ordered.map((b) => {
-      const key = this.cvdResetKey(b.start);
+      const key = this.cvdResetKey(b);
       if (key !== cvdKey) {
         cvd = 0;
         cvdKey = key;
       }
       const delta = b.askVol - b.bidVol;
       cvd += delta;
-      const { date } = etParts(b.start);
+      const date = b.etDate;
       if (date !== vwapDate) {
         pvCum = 0;
         volCum = 0;
@@ -406,6 +442,19 @@ export class OrderFlowAggregator {
       }
       pvCum += b.pvSum;
       volCum += b.volume;
+      const vwap = volCum > 0 ? pvCum / volCum : b.close;
+      // Closed bars are immutable: reuse the built bar (cells included)
+      // and only patch the cumulative fields. Only the live bar rebuilds.
+      const cached = this.barCache.get(b.start);
+      if (
+        cached &&
+        cached.version === b.version &&
+        cached.configVersion === this.configVersion
+      ) {
+        cached.bar.cvd = cvd;
+        cached.bar.vwap = vwap;
+        return cached.bar;
+      }
       const cells = this.buildCells(b);
       let pocPrice: number | null = null;
       let pocVol = -1;
@@ -416,7 +465,7 @@ export class OrderFlowAggregator {
           pocPrice = c.price;
         }
       }
-      return {
+      const bar: FootprintBar = {
         start: b.start,
         phase: sessionPhaseFor(b.start),
         open: b.open,
@@ -430,12 +479,18 @@ export class OrderFlowAggregator {
         delta,
         deltaPct: b.volume > 0 ? (delta / b.volume) * 100 : 0,
         cvd,
-        vwap: volCum > 0 ? pvCum / volCum : b.close,
+        vwap,
         unclassifiedPct:
           b.volume > 0 ? (b.neutralVol / b.volume) * 100 : 0,
         pocPrice,
         cells,
       };
+      this.barCache.set(b.start, {
+        version: b.version,
+        configVersion: this.configVersion,
+        bar,
+      });
+      return bar;
     });
     const last = bars[bars.length - 1];
     return {
