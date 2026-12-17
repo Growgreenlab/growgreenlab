@@ -192,8 +192,8 @@ export const MAPPABLE_FIELDS = [
   { key: "symbol", label: "Symbol *", aliases: ["symbol", "ticker", "instrument"] },
   { key: "side", label: "Side (Buy/Sell) *", aliases: ["b/s", "side", "action", "buy/sell", "direction"] },
   { key: "qty", label: "Quantity *", aliases: ["filled qty", "filled", "quantity", "qty", "filled qty", "shares", "volume"] },
-  { key: "price", label: "Price *", aliases: ["filled avg price", "avg price", "average filled price", "price", "fill price", "average price", "execution price"] },
-  { key: "time", label: "Fill Time", aliases: ["filled time", "fill time", "exec time", "execution time", "time", "date", "timestamp", "date/time", "datetime"] },
+  { key: "price", label: "Price *", aliases: ["filled avg price", "avg price", "average filled price", "trade price", "price", "fill price", "average price", "execution price"] },
+  { key: "time", label: "Fill Time", aliases: ["filled time", "fill time", "exec time", "execution time", "time", "filled date", "trade date", "date", "timestamp", "date/time", "datetime"] },
   { key: "fees", label: "Fees/Commission", aliases: ["commission", "comm", "fees", "fee"] },
   { key: "status", label: "Order Status", aliases: ["status", "order status", "state"] },
 ];
@@ -254,8 +254,10 @@ export function parseWithMapping(
       const side = sideRaw.startsWith("buy") ? "buy" : sideRaw.startsWith("sell") ? "sell" : null;
       const qty = parseNum(get(row, "qty"));
       const price = parseNum(get(row, "price"));
-      const fees = parseNum(get(row, "fees")) || 0;
-      const fillTime = parseBrokerTime(get(row, "time"));
+      // Some brokers (Webull AU) report commission as a negative
+      // deduction; fees are a cost, so store the magnitude.
+      const fees = Math.abs(parseNum(get(row, "fees")) || 0);
+      const fillTime = resolveFillTime(get(row, "time"), row);
 
       if (!symbol) { rejected.push({ row: rowNum, reason: "Missing symbol" }); return; }
       if (!side) { rejected.push({ row: rowNum, reason: `Unknown side: "${get(row, "side")}"` }); return; }
@@ -319,6 +321,16 @@ function parseNum(s: string): number {
 /** Parse "11/14/2025 11:31:56 EST" → ISO string */
 function parseBrokerTime(s: string): string | null {
   if (!s) return null;
+  // YYYY/MM/DD or YYYY-MM-DD, optionally with a time (Webull AU
+  // Trade/Filled Date columns). Handle before native parsing:
+  // Date("2026/12/16") is implementation-defined across browsers.
+  const ymd = s.trim().match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (ymd) {
+    const [, yr, mo, da, hh, mm, ss] = ymd;
+    const iso = `${yr}-${mo.padStart(2, "0")}-${da.padStart(2, "0")}T${(hh ?? "00").padStart(2, "0")}:${mm ?? "00"}:${ss ?? "00"}`;
+    const d0 = new Date(iso);
+    if (!isNaN(d0.getTime())) return d0.toISOString();
+  }
   // Try native parse first
   const d = new Date(s);
   if (!isNaN(d.getTime())) return d.toISOString();
@@ -334,6 +346,52 @@ function parseBrokerTime(s: string): string | null {
 }
 
 /**
+ * Combine a separate date column ("2026/12/16") with a time column
+ * ("11:55:28,GMT-05" — Webull AU Trade Record format) into an ISO
+ * timestamp. The GMT offset suffix (GMT-05, GMT+10, GMT+05:30) is
+ * honoured; without an offset the time is read as local, matching
+ * parseBrokerTime's naive-datetime behaviour.
+ */
+function combineDateAndTime(dateStr: string, timeStr: string): string | null {
+  const dm = dateStr.trim().match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/)
+    ?? (() => {
+      const m = dateStr.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+      return m ? [m[0], m[3], m[1], m[2]] : null;
+    })();
+  const tm = timeStr.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:,?\s*(?:GMT|UTC)\s*([+-])(\d{1,2})(?::?(\d{2}))?)?/i);
+  if (!dm || !tm) return null;
+  const [, yr, mo, da] = dm;
+  const [, hh, mm, ss, sign, offH, offM] = tm;
+  const base = `${yr}-${mo.padStart(2, "0")}-${da.padStart(2, "0")}T${hh.padStart(2, "0")}:${mm}:${ss ?? "00"}`;
+  const iso = sign
+    ? `${base}${sign}${offH.padStart(2, "0")}:${offM ?? "00"}`
+    : base;
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+/**
+ * Resolve a fill timestamp from the mapped/auto time value. When the
+ * value is a bare time of day (brokers that split date and time into
+ * separate columns, e.g. Webull AU), combine it with the row's date
+ * column so same-day fills keep their chronological order.
+ */
+function resolveFillTime(timeVal: string, row: Record<string, string>): string | null {
+  const v = (timeVal ?? "").trim();
+  if (/^\d{1,2}:\d{2}/.test(v)) {
+    for (const dateCol of ["filled date", "trade date", "date", "trade_date", "filled_date"]) {
+      const dateVal = row[dateCol];
+      if (dateVal) {
+        const combined = combineDateAndTime(dateVal, v);
+        if (combined) return combined;
+      }
+    }
+    return null; // bare time with no date column — no usable timestamp
+  }
+  return parseBrokerTime(v);
+}
+
+/**
  * Parse a broker CSV export. Auto-detects Webull format;
  * falls back to generic column matching.
  */
@@ -342,10 +400,20 @@ export function parseBrokerCsv(text: string): BrokerParseResult {
   const rejected: { row: number; reason: string }[] = [];
   const fills: ParsedBrokerFill[] = [];
 
-  // Detect Webull: has "filled time" + price column (either "avg price" or "filled avg price" format)
+  // Detect Webull. Two Trade Record variants:
+  //  - Canada/US order export: "filled time" + "avg price" /
+  //    "filled avg price".
+  //  - Australia trade record: Symbol, Name, Currency, Type,
+  //    Trade Date, Filled Date, Time, Buy/Sell, Quantity,
+  //    Trade Price, Gross/Net Amount, Commission.
   const sampleKeys = rows.length > 0 ? Object.keys(rows[0]) : [];
-  const isWebull = sampleKeys.includes("filled time") &&
+  const isWebullOrderExport = sampleKeys.includes("filled time") &&
     (sampleKeys.includes("avg price") || sampleKeys.includes("filled avg price"));
+  const isWebullTradeRecord = sampleKeys.includes("symbol") &&
+    sampleKeys.includes("buy/sell") &&
+    sampleKeys.includes("trade price") &&
+    (sampleKeys.includes("trade date") || sampleKeys.includes("filled date"));
+  const isWebull = isWebullOrderExport || isWebullTradeRecord;
   const broker = isWebull ? "Webull" : "Generic";
 
   // Column aliases
@@ -367,14 +435,16 @@ export function parseBrokerCsv(text: string): BrokerParseResult {
         if (status !== "filled") return; // skip pending/cancelled silently
       }
       const symbol = col(row, "symbol", "ticker").toUpperCase().replace(/[^A-Z0-9.\-]/g, "");
-      const sideRaw = col(row, "b/s", "side", "action").toLowerCase();
+      const sideRaw = col(row, "b/s", "side", "action", "buy/sell").toLowerCase();
       const side = sideRaw.startsWith("buy") ? "buy" : sideRaw.startsWith("sell") ? "sell" : null;
       const qty = parseNum(col(row, "filled qty", "filled", "quantity", "qty"));
-      const price = parseNum(col(row, "filled avg price", "avg price", "average filled price", "price", "fill price", "average price"));
+      const price = parseNum(col(row, "filled avg price", "avg price", "average filled price", "trade price", "price", "fill price", "average price"));
       const fillTimeRaw = col(row, "filled time", "fill time", "exec time", "execution time", "time", "date");
-      // Webull splits fees: Commission + Fee columns
-      const commission = parseNum(col(row, "commission", "comm")) || 0;
-      const fee = parseNum(col(row, "fee", "fees")) || 0;
+      // Webull splits fees: Commission + Fee columns. The AU trade
+      // record reports commission as a negative deduction, so store
+      // the magnitude (Canada/US report it positive — unchanged).
+      const commission = Math.abs(parseNum(col(row, "commission", "comm")) || 0);
+      const fee = Math.abs(parseNum(col(row, "fee", "fees")) || 0);
       const fees = commission + fee;
 
       if (!symbol) { rejected.push({ row: rowNum, reason: "Missing symbol" }); return; }
@@ -382,7 +452,9 @@ export function parseBrokerCsv(text: string): BrokerParseResult {
       if (!isFinite(qty) || qty <= 0) { rejected.push({ row: rowNum, reason: "Invalid quantity" }); return; }
       if (!isFinite(price) || price <= 0) { rejected.push({ row: rowNum, reason: "Invalid price" }); return; }
 
-      const fillTime = parseBrokerTime(fillTimeRaw);
+      // AU trade record splits date and time into separate columns;
+      // resolveFillTime recombines them (honouring the GMT offset).
+      const fillTime = resolveFillTime(fillTimeRaw, row);
       fills.push({
         symbol, side, qty, price, fillTime, fees,
         hash: fillHash(symbol, side, qty, price, fillTime),
