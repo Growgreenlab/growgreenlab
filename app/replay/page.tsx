@@ -12,7 +12,7 @@ import RiskCalculator from "../../components/RiskCalculator";
 import { ReplayEngine, formatMoney, formatSigned, countdownText, countdownTextFor, TICKS_PER_CANDLE, SECONDS_PER_CANDLE } from "../../lib/engine";
 import type { Candle, Fill, SessionMeta } from "../../lib/types";
 import { TIMEFRAMES, aggregateCandles, higherTimeframeProgress, timeframeMinutes, formatEtTime, type TimeframeId } from "../../lib/marketData";
-import { computeVwapSeries, sampleVwapToDisplay, lastVwapValue } from "../../lib/vwap";
+import { computeVwapSeries, sampleVwapToDisplay, lastVwapValue, PREMARKET_VWAP_ANCHOR_MINUTES_ET } from "../../lib/vwap";
 import {
   SealedCandleFeed,
   buildDrEngine,
@@ -607,27 +607,43 @@ function ReplayPageInner() {
   // on 1-minute candles; switching never touches replay state, positions,
   // orders, or the clock.
   const [timeframe, setTimeframe] = useState<TimeframeId>("1m");
-  // Indicators menu (chart overlays). VWAP defaults ON — it is a core
-  // setup reference (VWAP reclaim/pullback) — and the choice persists
-  // in localStorage like other replay UI preferences.
+  // Indicators menu (chart overlays). Both VWAPs default ON — VWAP
+  // is a core setup reference (reclaim/pullback), and the premarket
+  // VWAP (04:00 ET anchor) is the only VWAP that exists during the
+  // premarket session — and the choices persist in localStorage like
+  // other replay UI preferences. A saved preference from before the
+  // premarket line existed has no premarketVwap key, so its default
+  // ON stands and the line is visible immediately.
   const [showVwap, setShowVwap] = useState(true);
+  const [showPremarketVwap, setShowPremarketVwap] = useState(true);
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
   useEffect(() => {
     try {
       const raw = localStorage.getItem("ggl-replay-indicators");
       if (raw) {
-        const parsed = JSON.parse(raw) as { vwap?: boolean };
+        const parsed = JSON.parse(raw) as { vwap?: boolean; premarketVwap?: boolean };
         if (typeof parsed.vwap === "boolean") setShowVwap(parsed.vwap);
+        if (typeof parsed.premarketVwap === "boolean") setShowPremarketVwap(parsed.premarketVwap);
       }
-    } catch { /* preference only — default stands */ }
+    } catch { /* preference only — defaults stand */ }
+  }, []);
+  const persistIndicators = useCallback((vwap: boolean, premarketVwap: boolean) => {
+    try { localStorage.setItem("ggl-replay-indicators", JSON.stringify({ vwap, premarketVwap })); } catch { /* ignore */ }
   }, []);
   const toggleVwap = useCallback(() => {
     setShowVwap((prev) => {
       const next = !prev;
-      try { localStorage.setItem("ggl-replay-indicators", JSON.stringify({ vwap: next })); } catch { /* ignore */ }
+      persistIndicators(next, showPremarketVwap);
       return next;
     });
-  }, []);
+  }, [persistIndicators, showPremarketVwap]);
+  const togglePremarketVwap = useCallback(() => {
+    setShowPremarketVwap((prev) => {
+      const next = !prev;
+      persistIndicators(showVwap, next);
+      return next;
+    });
+  }, [persistIndicators, showVwap]);
   const [ended, setEnded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
@@ -1830,12 +1846,27 @@ function ReplayPageInner() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [version, timeframe, candles, chartCandles, showVwap]);
   const vwapValue = vwapSeries ? lastVwapValue(vwapSeries) : null;
+  // Premarket VWAP: same revealed-prefix computation and timeframe
+  // sampling, anchored 04:00 ET and continuing through the 16:00 ET
+  // close — the VWAP during premarket, then an extended-hours
+  // anchor diverging from the 09:30 session VWAP after the open.
+  const premarketVwapSeries = useMemo(() => {
+    const eng = engineRef.current;
+    if (!showPremarketVwap || !eng || !chartCandles) return null;
+    return sampleVwapToDisplay(eng.displayCandles, chartCandles, PREMARKET_VWAP_ANCHOR_MINUTES_ET);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [version, timeframe, candles, chartCandles, showPremarketVwap]);
+  const premarketVwapValue = premarketVwapSeries ? lastVwapValue(premarketVwapSeries) : null;
   // Daily Replay preview is intentionally unsealed (full day visible
-  // for start-candle selection), so its VWAP covers the preview day.
+  // for start-candle selection), so its VWAPs cover the preview day.
   const previewVwapSeries = useMemo(() => {
     if (!showVwap || !drPreview) return null;
     return computeVwapSeries(drPreview.candles);
   }, [showVwap, drPreview]);
+  const previewPremarketVwapSeries = useMemo(() => {
+    if (!showPremarketVwap || !drPreview) return null;
+    return computeVwapSeries(drPreview.candles, PREMARKET_VWAP_ANCHOR_MINUTES_ET);
+  }, [showPremarketVwap, drPreview]);
 
   // Timeframe-aware countdown: higher timeframes count down the full period.
   const tfCountdown = useMemo(() => {
@@ -3472,6 +3503,7 @@ function ReplayPageInner() {
               brackets={DR_EMPTY_BRACKETS}
               fitOnLoad
               vwapSeries={previewVwapSeries}
+              premarketVwapSeries={previewPremarketVwapSeries}
               fitAnchorIndex={drPreview.selected}
               onViewChange={(v) => { drPreviewViewRef.current = v; }}
               showFitAll
@@ -3869,7 +3901,7 @@ function ReplayPageInner() {
                   position: "absolute", top: 8, right: 8, zIndex: 6,
                   display: "flex", gap: 6, alignItems: "flex-start",
                 }}>
-                {/* Indicators menu — chart overlays (VWAP). */}
+                {/* Indicators menu — chart overlays (session + premarket VWAP). */}
                 <div style={{ position: "relative" }}>
                   <button
                     onClick={() => setIndicatorsOpen((o) => !o)}
@@ -3884,6 +3916,8 @@ function ReplayPageInner() {
                   >
                     Indicators{showVwap && vwapValue != null ? (
                       <span style={{ color: "#a78bfa" }}> · VWAP {vwapValue.toFixed(4)}</span>
+                    ) : showPremarketVwap && premarketVwapValue != null ? (
+                      <span style={{ color: "#f472b6" }}> · PM VWAP {premarketVwapValue.toFixed(4)}</span>
                     ) : null}
                   </button>
                   {indicatorsOpen && (
@@ -3891,7 +3925,7 @@ function ReplayPageInner() {
                       role="menu"
                       style={{
                         position: "absolute", top: "calc(100% + 4px)", right: 0, zIndex: 7,
-                        minWidth: 210, padding: 8, borderRadius: 8,
+                        minWidth: 238, maxWidth: "calc(100vw - 24px)", padding: 8, borderRadius: 8,
                         background: "rgba(10,14,20,0.96)",
                         border: "1px solid rgba(255,255,255,0.1)",
                         boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
@@ -3902,6 +3936,7 @@ function ReplayPageInner() {
                         fontSize: 12.5, color: "#e5e7eb", cursor: "pointer", padding: "4px 2px",
                       }}>
                         <input type="checkbox" checked={showVwap} onChange={toggleVwap} />
+                        <span aria-hidden style={{ display: "inline-block", width: 16, borderTop: "2px solid #a78bfa", flexShrink: 0 }} />
                         <span style={{ color: "#a78bfa", fontWeight: 700 }}>VWAP</span>
                         <span style={{ color: "#9aa4b2" }}>
                           {showVwap
@@ -3911,12 +3946,30 @@ function ReplayPageInner() {
                             : "hidden"}
                         </span>
                       </label>
+                      <label style={{
+                        display: "flex", alignItems: "center", gap: 8,
+                        fontSize: 12.5, color: "#e5e7eb", cursor: "pointer", padding: "4px 2px",
+                      }}>
+                        <input type="checkbox" checked={showPremarketVwap} onChange={togglePremarketVwap} />
+                        <span aria-hidden style={{ display: "inline-block", width: 16, borderTop: "2px dashed #f472b6", flexShrink: 0 }} />
+                        <span style={{ color: "#f472b6", fontWeight: 700 }}>Premarket VWAP</span>
+                        <span style={{ color: "#9aa4b2" }}>
+                          {showPremarketVwap
+                            ? premarketVwapValue != null
+                              ? premarketVwapValue.toFixed(4)
+                              : "starts 4:00 AM ET"
+                            : "hidden"}
+                        </span>
+                      </label>
                       <p style={{ margin: "6px 2px 2px", fontSize: 11, lineHeight: 1.45, color: "#9aa4b2" }}>
-                        Session VWAP from 9:30 AM ET, resets daily. Premarket
-                        volume is not included.
-                        {showVwap && vwapSeries && vwapValue == null
-                          ? " No VWAP yet — either premarket, or this data has no volume."
-                          : ""}
+                        VWAP from 9:30 AM ET, premarket volume not included.
+                        Premarket VWAP from 4:00 AM ET, continues to the
+                        4:00 PM close. Both reset daily.
+                        {showPremarketVwap && premarketVwapSeries && premarketVwapValue == null
+                          ? " No premarket VWAP yet — before 4:00 AM ET, or this data has no volume."
+                          : showVwap && vwapSeries && vwapValue == null && !showPremarketVwap
+                            ? " No VWAP yet — either premarket, or this data has no volume."
+                            : ""}
                       </p>
                     </div>
                   )}
@@ -4009,6 +4062,7 @@ function ReplayPageInner() {
                   historyCount={meta.startIndex}
                   sessionKey={chartSessionKey}
                   vwapSeries={vwapSeries}
+                  premarketVwapSeries={premarketVwapSeries}
                   overlays={{
                     hod: eng.hod,
                     stopLoss: eng.stopLoss,
@@ -4026,6 +4080,7 @@ function ReplayPageInner() {
                     sessionKey={chartSessionKey}
                     countdown={tfCountdown}
                     vwapSeries={vwapSeries}
+                    premarketVwapSeries={premarketVwapSeries}
                     lastPrice={snap.price}
                     brackets={brackets}
                     showFitAll={isDr}

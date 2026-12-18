@@ -12,6 +12,7 @@ const GRID = "rgba(148, 163, 184, 0.09)";
 const AXIS = "#8b9bab";
 const HOD_COLOR = "#fbbf24";
 const VWAP_COLOR = "#a78bfa";
+const PREMARKET_VWAP_COLOR = "#f472b6"; // dashed pink, matches LwcChart + Indicators menu
 
 // Viewport limits: px per candle slot
 const MIN_SLOT = 1.5;
@@ -43,6 +44,10 @@ interface Props {
    *  computed from the revealed prefix only; null = gap. Omit/null =
    *  no VWAP line. Same contract as LwcChart's vwapSeries. */
   vwapSeries?: (number | null)[] | null;
+  /** Optional premarket-VWAP values aligned to `candles` (lib/vwap,
+   *  04:00 ET anchor through the 16:00 ET close), same contract as
+   *  vwapSeries. Drawn dashed pink, pill "PM VWAP". Omit/null = none. */
+  premarketVwapSeries?: (number | null)[] | null;
 }
 
 /**
@@ -52,7 +57,7 @@ interface Props {
  * spacing scale together with zoom; volume bars share the same x-mapping
  * so everything stays aligned. Only the revealed prefix is ever drawn.
  */
-export default function CandleChart({ candles, revealedCount, overlays, height, historyCount = 0, sessionKey = "", vwapSeries }: Props) {
+export default function CandleChart({ candles, revealedCount, overlays, height, historyCount = 0, sessionKey = "", vwapSeries, premarketVwapSeries }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef({ slot: DEFAULT_SLOT, scrollX: 0, priceShift: 0 });
@@ -64,8 +69,8 @@ export default function CandleChart({ candles, revealedCount, overlays, height, 
   const drawRef = useRef<() => void>(() => {});
   const fitViewRef = useRef<() => void>(() => {});
   const priceHRef = useRef(0);
-  const propsRef = useRef({ candles, revealedCount, overlays, height, historyCount, vwapSeries });
-  propsRef.current = { candles, revealedCount, overlays, height, historyCount, vwapSeries };
+  const propsRef = useRef({ candles, revealedCount, overlays, height, historyCount, vwapSeries, premarketVwapSeries });
+  propsRef.current = { candles, revealedCount, overlays, height, historyCount, vwapSeries, premarketVwapSeries };
   const [canReset, setCanReset] = useState(false);
 
   const markZoomed = () => {
@@ -275,11 +280,11 @@ export default function CandleChart({ candles, revealedCount, overlays, height, 
       }
       ctx.globalAlpha = 1;
 
-      const pill = (text: string, color: string, yy: number) => {
+      const pill = (text: string, color: string, yy: number, below = false) => {
         ctx.font = "600 10.5px ui-monospace, monospace";
         const tw = ctx.measureText(text).width;
         const pw2 = tw + 14, ph = 18;
-        const px = 6, py = Math.max(PAD_T + 2, Math.min(PAD_T + priceH - ph - 2, yy - ph - 4));
+        const px = 6, py = Math.max(PAD_T + 2, Math.min(PAD_T + priceH - ph - 2, below ? yy + 4 : yy - ph - 4));
         ctx.fillStyle = "rgba(6,10,12,0.9)";
         ctx.strokeStyle = color; ctx.lineWidth = 1;
         ctx.beginPath();
@@ -299,27 +304,40 @@ export default function CandleChart({ candles, revealedCount, overlays, height, 
         pill(label, color, yy);
       };
 
-      // Session VWAP line (opt-in): polyline over revealed candles,
-      // broken at nulls (premarket/after-hours/no volume). Values come
-      // from the parent (lib/vwap over the revealed 1m prefix), so
-      // this only ever draws what replay has already revealed.
-      if (p.vwapSeries) {
-        ctx.strokeStyle = VWAP_COLOR;
+      // Anchored VWAP lines (opt-in): polylines over revealed
+      // candles, broken at nulls (pre-anchor/after-hours/no volume).
+      // Values come from the parent (lib/vwap over the revealed 1m
+      // prefix), so this only ever draws what replay has already
+      // revealed. Session VWAP solid lavender, pill above the line;
+      // premarket VWAP dashed pink, pill below — the two stay
+      // tellable-apart where they run close after the open.
+      const vwapLine = (
+        series: (number | null)[] | null | undefined,
+        color: string,
+        label: string,
+        dashed: boolean,
+      ) => {
+        if (!series) return;
+        ctx.strokeStyle = color;
         ctx.lineWidth = 2;
         ctx.lineJoin = "round";
+        ctx.setLineDash(dashed ? [7, 5] : []);
         let pen = false;
-        let lastVwap: number | null = null;
+        let last: number | null = null;
         ctx.beginPath();
         for (let i = d0; i <= d1; i++) {
-          const v = p.vwapSeries[i];
+          const v = series[i];
           if (v == null) { pen = false; continue; }
-          lastVwap = v;
+          last = v;
           if (!pen) { ctx.moveTo(x(i), y(v)); pen = true; }
           else ctx.lineTo(x(i), y(v));
         }
         ctx.stroke();
-        if (lastVwap != null) pill(`VWAP ${lastVwap.toFixed(4)}`, VWAP_COLOR, y(lastVwap));
-      }
+        ctx.setLineDash([]);
+        if (last != null) pill(`${label} ${last.toFixed(4)}`, color, y(last), dashed);
+      };
+      vwapLine(p.vwapSeries, VWAP_COLOR, "VWAP", false);
+      vwapLine(p.premarketVwapSeries, PREMARKET_VWAP_COLOR, "PM VWAP", true);
 
       const ov = p.overlays;
       if (ov.hod != null) hline(ov.hod, HOD_COLOR, `HOD ${ov.hod.toFixed(2)}`);
@@ -646,7 +664,7 @@ export default function CandleChart({ candles, revealedCount, overlays, height, 
     prevNRef.current = n;
     drawRef.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [candles, revealedCount, overlays, height, sessionKey, vwapSeries]);
+  }, [candles, revealedCount, overlays, height, sessionKey, vwapSeries, premarketVwapSeries]);
 
   return (
     <div ref={wrapRef} style={{ width: "100%", height: "100%", position: "relative", minHeight: 240 }}>

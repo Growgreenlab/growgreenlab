@@ -226,6 +226,81 @@ class CandleHighlightPrimitive implements ISeriesPrimitive {
   }
 }
 
+/* ---------- Anchored VWAP lines (opt-in; session + premarket) ----------
+ * One sync hook drives both VWAP lines so they cannot drift apart in
+ * push discipline: the series is created lazily on first use (parents
+ * that never pass VWAP — drills — never create it), full setData on
+ * session change / shrink (step-back, scrub, reset) / toggle-on,
+ * otherwise update() from the previously-last point (the forming
+ * candle's VWAP moves tick by tick) through any appended points.
+ * Null values become whitespace points so the line breaks across
+ * pre-anchor, after-hours, and session boundaries instead of
+ * bridging them. Values come from the parent (lib/vwap over the
+ * revealed 1m prefix only), so a line can never leak or repaint. */
+function useAnchoredVwapLine(
+  chartRef: MutableRefObject<IChartApi | null>,
+  candles: Candle[],
+  revealedCount: number,
+  sessionKey: string,
+  values: (number | null)[] | null | undefined,
+  color: string,
+  title: string,
+  lineStyle: LineStyle,
+) {
+  const seriesRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const pushedRef = useRef<{ key: string; n: number } | null>(null);
+  const chartUsedRef = useRef<IChartApi | null>(null);
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    if (chartUsedRef.current !== chart) {
+      // Chart was torn down and recreated (remount): the old series
+      // died with it — forget it and rebuild on the new chart.
+      seriesRef.current = null;
+      pushedRef.current = null;
+      chartUsedRef.current = chart;
+    }
+    if (!values) {
+      if (seriesRef.current && pushedRef.current) {
+        try { seriesRef.current.setData([]); } catch { /* never break data path */ }
+        pushedRef.current = null;
+      }
+      return;
+    }
+    try {
+      if (!seriesRef.current) {
+        seriesRef.current = chart.addSeries(LineSeries, {
+          color,
+          lineWidth: 2,
+          lineStyle,
+          title,
+          priceLineVisible: false,
+          lastValueVisible: true,
+          crosshairMarkerVisible: true,
+        });
+      }
+      const vs = seriesRef.current;
+      const n = Math.max(0, Math.min(revealedCount, candles.length, values.length));
+      const toPoint = (i: number) => {
+        const time = Math.floor(candles[i].t / 1000) as UTCTimestamp;
+        const v = values[i];
+        return v == null ? { time } : { time, value: v };
+      };
+      const prev = pushedRef.current;
+      if (!prev || prev.key !== sessionKey || n < prev.n) {
+        const pts = [];
+        for (let i = 0; i < n; i++) pts.push(toPoint(i));
+        vs.setData(pts);
+      } else if (n > 0) {
+        for (let i = Math.max(0, prev.n - 1); i < n; i++) vs.update(toPoint(i));
+      }
+      pushedRef.current = { key: sessionKey, n };
+    } catch {
+      /* VWAP must never break the candle data path */
+    }
+  }, [chartRef, candles, revealedCount, sessionKey, values, color, title, lineStyle]);
+}
+
 interface BracketLevels {
   plannedSL: number | null;
   plannedTP: number | null;
@@ -260,6 +335,12 @@ interface Props {
    *  no volume yet). Omit or null = no VWAP line (drills, indicator
    *  toggled off). */
   vwapSeries?: (number | null)[] | null;
+  /** Optional premarket-VWAP values aligned to `candles` (lib/vwap,
+   *  04:00 ET anchor, continuing through the 16:00 ET close), same
+   *  revealed-prefix contract as vwapSeries. Drawn dashed pink with
+   *  title "PM VWAP" so it is unmistakable next to the solid
+   *  lavender session VWAP. Omit or null = no premarket line. */
+  premarketVwapSeries?: (number | null)[] | null;
   /** If true, fit the time scale to content on initial data load (drills). */
   fitOnLoad?: boolean;
   /** Optional (Daily Replay preview): index of the candle the initial
@@ -369,16 +450,13 @@ interface Props {
   onDrawingToolChange: (tool: DrawingTool) => void;
 }
 
-export default function LwcChart({ candles, revealedCount, sessionKey, countdown, lastPrice, brackets, referenceLevels, vwapSeries, fitOnLoad, fitAnchorIndex, showFitAll, stableScale, onCandleClick, captureHandleRef, onViewChange, initialView, highlightTimeSec, highlightSpanSec, onPlannedDrag, onActiveDrag, drawings, onDrawingsChange, drawingTool, onDrawingToolChange }: Props) {
+export default function LwcChart({ candles, revealedCount, sessionKey, countdown, lastPrice, brackets, referenceLevels, vwapSeries, premarketVwapSeries, fitOnLoad, fitAnchorIndex, showFitAll, stableScale, onCandleClick, captureHandleRef, onViewChange, initialView, highlightTimeSec, highlightSpanSec, onPlannedDrag, onActiveDrag, drawings, onDrawingsChange, drawingTool, onDrawingToolChange }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const elRef = useRef<HTMLDivElement>(null);
   const countdownRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
-  // Session VWAP line (opt-in; created lazily, see sync effect below).
-  const vwapSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
-  const vwapPushedRef = useRef<{ key: string; n: number } | null>(null);
   // Tracks what we've pushed so we can use update() instead of setData().
   const pushedRef = useRef<BarPushState | null>(null);
   // Bracket price lines: planned (dashed) vs active (solid, engine-linked).
@@ -828,8 +906,6 @@ export default function LwcChart({ candles, revealedCount, sessionKey, countdown
       chartRef.current = null;
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
-      vwapSeriesRef.current = null;
-      vwapPushedRef.current = null;
     };
   }, []);
 
@@ -1128,56 +1204,13 @@ export default function LwcChart({ candles, revealedCount, sessionKey, countdown
     }
   }, [candles, revealedCount, sessionKey, countdown, lastPrice]);
 
-  // Session VWAP line (opt-in via vwapSeries; see prop docs). The
-  // series is created lazily on first use so parents that never pass
-  // VWAP (drills) are literally unaffected. Sync mirrors the candle
-  // push discipline: full setData on session change / shrink
-  // (step-back, scrub, reset) / toggle-on, otherwise update() from
-  // the previously-last point (the forming candle's VWAP moves tick
-  // by tick) through any appended points. Null values become
-  // whitespace points so the line breaks across premarket,
-  // after-hours, and session boundaries instead of bridging them.
-  useEffect(() => {
-    const chart = chartRef.current;
-    if (!chart) return;
-    if (!vwapSeries) {
-      if (vwapSeriesRef.current && vwapPushedRef.current) {
-        try { vwapSeriesRef.current.setData([]); } catch { /* never break data path */ }
-        vwapPushedRef.current = null;
-      }
-      return;
-    }
-    try {
-      if (!vwapSeriesRef.current) {
-        vwapSeriesRef.current = chart.addSeries(LineSeries, {
-          color: "#a78bfa",
-          lineWidth: 2,
-          title: "VWAP",
-          priceLineVisible: false,
-          lastValueVisible: true,
-          crosshairMarkerVisible: true,
-        });
-      }
-      const vs = vwapSeriesRef.current;
-      const n = Math.max(0, Math.min(revealedCount, candles.length, vwapSeries.length));
-      const toPoint = (i: number) => {
-        const time = Math.floor(candles[i].t / 1000) as UTCTimestamp;
-        const v = vwapSeries[i];
-        return v == null ? { time } : { time, value: v };
-      };
-      const prev = vwapPushedRef.current;
-      if (!prev || prev.key !== sessionKey || n < prev.n) {
-        const pts = [];
-        for (let i = 0; i < n; i++) pts.push(toPoint(i));
-        vs.setData(pts);
-      } else if (n > 0) {
-        for (let i = Math.max(0, prev.n - 1); i < n; i++) vs.update(toPoint(i));
-      }
-      vwapPushedRef.current = { key: sessionKey, n };
-    } catch {
-      /* VWAP must never break the candle data path */
-    }
-  }, [candles, revealedCount, sessionKey, vwapSeries]);
+  // Anchored VWAP lines (opt-in; see prop docs + useAnchoredVwapLine).
+  // Session VWAP: solid lavender. Premarket VWAP: dashed pink,
+  // "PM VWAP" — visually distinct at phone width even where the two
+  // lines run close after the open. Colors match the Indicators
+  // menu swatches in app/replay/page.tsx and CandleChart's pills.
+  useAnchoredVwapLine(chartRef, candles, revealedCount, sessionKey, vwapSeries, "#a78bfa", "VWAP", LineStyle.Solid);
+  useAnchoredVwapLine(chartRef, candles, revealedCount, sessionKey, premarketVwapSeries, "#f472b6", "PM VWAP", LineStyle.Dashed);
 
   // Single-candle highlight primitive (Daily Replay only): attach
   // lazily on first target, retarget in place while one is set, and
